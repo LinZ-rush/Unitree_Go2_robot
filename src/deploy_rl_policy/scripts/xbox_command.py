@@ -18,7 +18,7 @@ class XboxController:
         )
         self._last_msg_time =0
         self._timeout = 0.1
-        self.max_speed=1
+        self.max_speed=2
 
     def _joy_callback(self, msg: Joy):
         self.axes = msg.axes
@@ -39,3 +39,14 @@ class XboxController:
         if len(self.buttons) >= 6:
             return self.buttons[index1] == 1, self.buttons[index2] == 1
         return 0, 0
+
+    def jump_pressed(self):
+        if len(self.buttons) >= 6:
+            return self.buttons[2] == 1  # X button
+        return 0
+
+    def gait_pressed(self):
+        if len(self.buttons) >= 10:
+            if self.buttons[3] == 1:    # Y button
+                return 1
+        return 0

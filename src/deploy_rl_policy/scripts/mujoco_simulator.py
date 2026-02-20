@@ -7,82 +7,81 @@ import mujoco
 import numpy as np
 from unitree_go.msg import LowState,LowCmd
 from pathlib import Path
-from xbox_command import XboxController
-from std_msgs.msg import Float32MultiArray
+from std_msgs.msg import Float32MultiArray,Float32
 import threading
 import time
-from std_msgs.msg import Float32MultiArray
 project_root=Path(__file__).parents[4]
 class MujocoSimulator(Node):
     def __init__(self):
         super().__init__("mujoco_simulator")
-        self.cmd_sub = XboxController(self)  
         self.low_state_puber=self.create_publisher(LowState,"/mujoco/lowstate",10)
         self.pos_pub=self.create_publisher(Float32MultiArray,"/mujoco/pos",10)
         self.force_pub=self.create_publisher(Float32MultiArray,"/mujoco/force",10)
         self.torque_pub=self.create_publisher(Float32MultiArray,"/mujoco/torque",10)
+        self.height_pub=self.create_publisher(Float32,"/mujoco/height",10)
+        self.vel_pub=self.create_publisher(Float32MultiArray,"/mujoco/vel",10)
         self.target_torque_suber=self.create_subscription(LowCmd,"/mujoco/lowcmd",self.target_torque_callback,10)
 
         self.step_counter = 0
-        self.xml_path=project_root/"resources"/"go2"/"scene_terrain.xml"
+        self.xml_path=project_root/"resources"/"go2"/"go2.xml"
         # Initialize Mujoco
         self.init_mujoco()
         self.target_dof_pos=[0]*12
-        self.tau=[0.0]*12        
+        self.tau=[0.0]*12
         # Load params
-        self.timer = self.create_timer(0.002, self.publish_sensor_data)
+        self.timer = self.create_timer(0.001, self.publish_sensor_data)
         self.timer2=self.create_timer(0.001,self.update_tau)
         self.running=True
-        self.kps=np.array([30.0]*12)
-        self.kds=np.array([0.75]*12)
+        self.kps=np.array([100.0]*12)
+        self.kds=np.array([2.0]*12)
         self.recieve_data=False
         self.sim_thread=threading.Thread(target=self.step_simulation)
         self.sim_thread.start()
 
     def init_mujoco(self):
         """Initialize Mujoco model and data"""
-        
+
         self.m = mujoco.MjModel.from_xml_path(str(self.xml_path))
         self.d = mujoco.MjData(self.m)
-        self.m.opt.timestep = 0.005 
+        self.m.opt.timestep = 0.001
         self.viewer = mujoco.viewer.launch_passive(self.m, self.d)
         print("Number of qpos:", self.m.nq)
         print("Joint order:")
         for i in range(self.m.njnt):
             print(f"{i}: {self.m.joint(i).name}")
-   
-        
+
+
     def target_torque_callback(self,msg):
         self.recieve_data=True
         for i in range(12):
             self.target_dof_pos[i]=msg.motor_cmd[i].q
             self.kps[i]=msg.motor_cmd[i].kp
             self.kds[i]=msg.motor_cmd[i].kd
-            
+
     def update_tau(self):
         if not self.recieve_data:
             return
         for i in range(12):
             self.tau[i]=self.pd_control(self.target_dof_pos[i],self.d.qpos[7+i],self.kps[i],self.d.qvel[6+i],self.kds[i])
-        
+
     def step_simulation(self):
         while self.viewer.is_running() and self.running :
             if not self.recieve_data:
                 continue
-            step_start=time.time()
+            step_start=time.perf_counter()
             """Main simulation step (executed in another thread)"""
             self.d.ctrl[:]=self.tau
             Torque=Float32MultiArray()
             Torque.data=self.tau
             self.torque_pub.publish(Torque)
             # Mujoco step
-            mujoco.mj_step(self.m, self.d)  
+            mujoco.mj_step(self.m, self.d)
             # Sync Mujoco viewer
             self.viewer.sync()
-            time_until_next_step = self.m.opt.timestep - (time.time() - step_start)
+            time_until_next_step = self.m.opt.timestep - (time.perf_counter() - step_start)
             if time_until_next_step > 0:
                 time.sleep(time_until_next_step)
-            
+
     def stop_simulation(self):
         self.running=False
         self.sim_thread.join()
@@ -99,21 +98,37 @@ class MujocoSimulator(Node):
         pos=Float32MultiArray()
         pos.data=self.d.qpos[:19].tolist()
         self.pos_pub.publish(pos)
-  
+
+        height_msg=Float32()
+        height_msg.data=float(self.d.qpos[2])
+        self.height_pub.publish(height_msg)
+
+        vel=Float32MultiArray()
+        vel.data=self.d.sensordata[52:55].astype(np.float32).tolist()
+        self.vel_pub.publish(vel)
+
         Force=Float32MultiArray()
-        f1=self.d.sensordata[55:55+3]+[0,0,0]
-        f2=self.d.sensordata[55+3:55+6]+[0,0,0]
-        f3=self.d.sensordata[55+6:55+9]+[0,0,0]
-        f4=self.d.sensordata[55+9:55+12]+[0,0,0]
-        # Force.data=f1+f2+f3+f4
-        # self.force_pub.publish(Force)
-    
+        fl_site_id = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_SITE, "FL_foot_site")
+        fl_site_xmat = np.reshape(self.d.site_xmat[fl_site_id], (3, 3))
+        f1=fl_site_xmat.dot(np.array(self.d.sensordata[55:55+3])).tolist()
+        fr_site_id = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_SITE, "FR_foot_site")
+        fr_site_xmat = np.reshape(self.d.site_xmat[fr_site_id], (3, 3))
+        f2=fr_site_xmat.dot(np.array(self.d.sensordata[55+3:55+6])).tolist()
+        rl_site_id = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_SITE, "RL_foot_site")
+        rl_site_xmat = np.reshape(self.d.site_xmat[rl_site_id], (3, 3))
+        f3=rl_site_xmat.dot(np.array(self.d.sensordata[55+6:55+9])).tolist()
+        rr_site_id = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_SITE, "RR_foot_site")
+        rr_site_xmat = np.reshape(self.d.site_xmat[rr_site_id], (3, 3))
+        f4=rr_site_xmat.dot(np.array(self.d.sensordata[55+9:55+12])).tolist()
+        Force.data=f1+f2+f3+f4
+        self.force_pub.publish(Force)
+
     @staticmethod
     def pd_control(target_q, q, kp, dq, kd):
         """Calculates torques from position commands"""
         torques=(target_q - q) * kp -  dq * kd
         return torques
-    
+
 def main(args=None):
     rclpy.init(args=args)
     node = MujocoSimulator()
@@ -129,4 +144,3 @@ def main(args=None):
 
 if __name__ == "__main__":
     main()
-
